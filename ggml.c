@@ -19424,16 +19424,37 @@ static bool gguf_fread_el(FILE * file, void * dst, size_t size, size_t * offset)
     return n == size;
 }
 
-static bool gguf_fread_str(FILE * file, struct gguf_str * p, size_t * offset) {
+static bool gguf_fread_str(FILE * file, struct gguf_str * p, size_t * offset, size_t fsize) {
     p->n    = 0;
     p->data = NULL;
 
     bool ok = true;
 
-    ok = ok && gguf_fread_el(file, &p->n,    sizeof(p->n), offset); p->data = calloc(p->n + 1, 1);
+    ok = ok && gguf_fread_el(file, &p->n,    sizeof(p->n), offset);
+    ok = ok && *offset <= fsize && p->n <= fsize - *offset && p->n < SIZE_MAX - 1;
+    ok = ok && (p->data = calloc(p->n + 1, 1)) != NULL;
     ok = ok && gguf_fread_el(file,  p->data, p->n,         offset);
 
     return ok;
+}
+
+static bool gguf_file_size(FILE * file, size_t * size) {
+#ifdef _WIN32
+    if (_fseeki64(file, 0, SEEK_END) != 0) {
+        return false;
+    }
+    const __int64 n = _ftelli64(file);
+#else
+    if (fseek(file, 0, SEEK_END) != 0) {
+        return false;
+    }
+    const long n = ftell(file);
+#endif
+    if (n < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        return false;
+    }
+    *size = (size_t) n;
+    return true;
 }
 
 struct gguf_context * gguf_init_empty(void) {
@@ -19468,10 +19489,17 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         return NULL;
     }
 
+    size_t fsize = 0;
+    if (!gguf_file_size(file, &fsize)) {
+        fprintf(stderr, "%s: failed to get file size\n", __func__);
+        fclose(file);
+        return NULL;
+    }
+
     // offset from start of file
     size_t offset = 0;
 
-    char magic[4];
+    char magic[4] = {0};
     enum ggml_sparse_deriv sparse_deriv;
 
     // check the magic before making allocations
@@ -19483,7 +19511,7 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         } else if (strncmp(magic, GGUF_POWERINFER_MAGIC, sizeof(magic)) == 0) {
             sparse_deriv = GGML_SPARSE_INFERENCE;
         } else {
-            fprintf(stderr, "%s: invalid magic characters %s.\n", __func__, magic);
+            fprintf(stderr, "%s: invalid magic characters %.4s.\n", __func__, magic);
             fclose(file);
             return NULL;
         }
@@ -19524,14 +19552,20 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
     // read the kv pairs
     {
-        ctx->kv = malloc(ctx->header.n_kv * sizeof(struct gguf_kv));
+        // each kv pair has at least a key length and a type
+        if (ctx->header.n_kv > fsize/(sizeof(uint64_t) + sizeof(enum gguf_type))) {
+            ok = false;
+        } else {
+            ctx->kv = calloc(ctx->header.n_kv, sizeof(struct gguf_kv));
+            ok = ctx->kv != NULL || ctx->header.n_kv == 0;
+        }
 
-        for (uint32_t i = 0; i < ctx->header.n_kv; ++i) {
+        for (uint32_t i = 0; ok && i < ctx->header.n_kv; ++i) {
             struct gguf_kv * kv = &ctx->kv[i];
 
             //fprintf(stderr, "%s: reading kv %d\n", __func__, i);
 
-            ok = ok && gguf_fread_str(file, &kv->key,                    &offset);
+            ok = ok && gguf_fread_str(file, &kv->key,                    &offset, fsize);
             ok = ok && gguf_fread_el (file, &kv->type, sizeof(kv->type), &offset);
 
             //fprintf(stderr, "%s: reading kv with key %s\n", __func__, kv->key.data);
@@ -19548,7 +19582,7 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
                 case GGUF_TYPE_INT64:   ok = ok && gguf_fread_el (file, &kv->value.int64,   sizeof(kv->value.int64),   &offset); break;
                 case GGUF_TYPE_FLOAT64: ok = ok && gguf_fread_el (file, &kv->value.float64, sizeof(kv->value.float64), &offset); break;
                 case GGUF_TYPE_BOOL:    ok = ok && gguf_fread_el (file, &kv->value.bool_,   sizeof(kv->value.bool_),   &offset); break;
-                case GGUF_TYPE_STRING:  ok = ok && gguf_fread_str(file, &kv->value.str,                                &offset); break;
+                case GGUF_TYPE_STRING:  ok = ok && gguf_fread_str(file, &kv->value.str,                                &offset, fsize); break;
                 case GGUF_TYPE_ARRAY:
                     {
                         ok = ok && gguf_fread_el(file, &kv->value.arr.type, sizeof(kv->value.arr.type), &offset);
@@ -19567,14 +19601,16 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
                             case GGUF_TYPE_FLOAT64:
                             case GGUF_TYPE_BOOL:
                                 {
-                                    kv->value.arr.data = malloc(kv->value.arr.n * GGUF_TYPE_SIZE[kv->value.arr.type]);
+                                    ok = ok && kv->value.arr.n <= (fsize - offset)/GGUF_TYPE_SIZE[kv->value.arr.type];
+                                    ok = ok && (kv->value.arr.data = malloc(kv->value.arr.n * GGUF_TYPE_SIZE[kv->value.arr.type])) != NULL;
                                     ok = ok && gguf_fread_el(file, kv->value.arr.data, kv->value.arr.n * GGUF_TYPE_SIZE[kv->value.arr.type], &offset);
                                 } break;
                             case GGUF_TYPE_STRING:
                                 {
-                                    kv->value.arr.data = malloc(kv->value.arr.n * sizeof(struct gguf_str));
-                                    for (uint32_t j = 0; j < kv->value.arr.n; ++j) {
-                                        ok = ok && gguf_fread_str(file, &((struct gguf_str *) kv->value.arr.data)[j], &offset);
+                                    ok = ok && kv->value.arr.n <= (fsize - offset)/sizeof(uint64_t);
+                                    ok = ok && (kv->value.arr.data = calloc(kv->value.arr.n, sizeof(struct gguf_str))) != NULL;
+                                    for (uint32_t j = 0; ok && j < kv->value.arr.n; ++j) {
+                                        ok = ok && gguf_fread_str(file, &((struct gguf_str *) kv->value.arr.data)[j], &offset, fsize);
                                     }
                                 } break;
                             case GGUF_TYPE_ARRAY:
@@ -19599,7 +19635,20 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
     // read the tensor infos
     {
-        ctx->infos = malloc(ctx->header.n_tensors * sizeof(struct gguf_tensor_info));
+        // each tensor info has at least a name length, n_dims, type and offset
+        if (ctx->header.n_tensors > fsize/(sizeof(uint64_t) + sizeof(uint32_t) + sizeof(enum ggml_type) + sizeof(uint64_t))) {
+            ok = false;
+        } else {
+            ctx->infos = calloc(ctx->header.n_tensors, sizeof(struct gguf_tensor_info));
+            ok = ctx->infos != NULL || ctx->header.n_tensors == 0;
+        }
+
+        if (!ok) {
+            fprintf(stderr, "%s: failed to read tensor info\n", __func__);
+            fclose(file);
+            gguf_free(ctx);
+            return NULL;
+        }
 
         for (uint32_t i = 0; i < ctx->header.n_tensors; ++i) {
             struct gguf_tensor_info * info = &ctx->infos[i];
@@ -19608,12 +19657,14 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
                 info->ne[j] = 1;
             }
 
-            ok = ok && gguf_fread_str(file, &info->name,                          &offset);
+            ok = ok && gguf_fread_str(file, &info->name,                          &offset, fsize);
             ok = ok && gguf_fread_el (file, &info->n_dims, sizeof(info->n_dims),  &offset);
-            for (uint32_t j = 0; j < info->n_dims; ++j) {
+            ok = ok && info->n_dims <= GGML_MAX_DIMS;
+            for (uint32_t j = 0; ok && j < info->n_dims; ++j) {
                 ok = ok && gguf_fread_el(file, &info->ne[j], sizeof(info->ne[j]), &offset);
             }
             ok = ok && gguf_fread_el (file, &info->type,   sizeof(info->type),    &offset);
+            ok = ok && (uint32_t) info->type < GGML_TYPE_COUNT && ggml_blck_size(info->type) != 0;
             ok = ok && gguf_fread_el (file, &info->offset, sizeof(info->offset),  &offset);
 
             if (!ok) {
@@ -19630,6 +19681,13 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
     int alignment_idx = gguf_find_key(ctx, "general.alignment");
     if (alignment_idx != -1) {
         ctx->alignment = gguf_get_val_u32(ctx, alignment_idx);
+    }
+
+    if (ctx->alignment == 0 || (ctx->alignment & (ctx->alignment - 1)) != 0) {
+        fprintf(stderr, "%s: invalid alignment %zu\n", __func__, ctx->alignment);
+        fclose(file);
+        gguf_free(ctx);
+        return NULL;
     }
 
     // we require the data section to be aligned, so take into account any padding
@@ -19651,6 +19709,18 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
         for (uint32_t i = 0; i < ctx->header.n_tensors; ++i) {
             struct gguf_tensor_info * info = &ctx->infos[i];
 
+            // the product of the non-zero dimensions is bounded by the file size, so the products below cannot overflow
+            uint64_t ne_max = fsize;
+            for (int j = 0; j < GGML_MAX_DIMS; ++j) {
+                if (info->ne[j] > ne_max) {
+                    fprintf(stderr, "%s: tensor '%s' has too many elements\n", __func__, info->name.data);
+                    fclose(file);
+                    gguf_free(ctx);
+                    return NULL;
+                }
+                ne_max = info->ne[j] == 0 ? ne_max : ne_max/info->ne[j];
+            }
+
             const int64_t ne =
                 (int64_t) info->ne[0] *
                 (int64_t) info->ne[1] *
@@ -19666,6 +19736,16 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
             }
 
             const size_t size_cur = (ne*ggml_type_size(info->type))/ggml_blck_size(info->type);
+
+            // the tensor data must be aligned and lie within the data section of the file
+            if (info->offset % ctx->alignment != 0 || ctx->offset > fsize ||
+                info->offset > fsize - ctx->offset || size_cur > fsize - ctx->offset - info->offset) {
+                fprintf(stderr, "%s: tensor '%s' at offset %" PRIu64 " with size %zu is misaligned or out of bounds (data offset %zu, file size %zu)\n",
+                        __func__, info->name.data, info->offset, size_cur, ctx->offset, fsize);
+                fclose(file);
+                gguf_free(ctx);
+                return NULL;
+            }
 
             ctx->size += GGML_PAD(size_cur, ctx->alignment);
         }
@@ -19707,6 +19787,7 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
                 fprintf(stderr, "%s: failed to read tensor data\n", __func__);
                 fclose(file);
                 ggml_free(ctx_data);
+                *params.ctx = NULL;
                 gguf_free(ctx);
                 return NULL;
             }
@@ -19737,6 +19818,11 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
 
             // point the data member to the appropriate location in the binary blob using the tensor infos
             if (!params.no_alloc) {
+                if (ctx->infos[i].offset + ggml_nbytes(cur) > ctx->size) {
+                    ok = false;
+                    break;
+                }
+
               //cur->data = (char *) data->data + ctx->infos[i].offset - ctx->offset; // offset from start of file
                 cur->data = (char *) data->data + ctx->infos[i].offset;               // offset from data
             }
@@ -19746,6 +19832,7 @@ struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_p
             fprintf(stderr, "%s: failed to read the tensor data\n", __func__);
             fclose(file);
             ggml_free(ctx_data);
+            *params.ctx = NULL;
             gguf_free(ctx);
             return NULL;
         }
